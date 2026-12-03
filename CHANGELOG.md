@@ -2,6 +2,37 @@
 
 All notable changes to PQLite will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- **Encryption codec: ML-KEM keypair not bound to the password; decapsulation
+  success treated as key correctness.** `pqc_codec_init_existing()` generated
+  a fresh *random* ML-KEM keypair with `OQS_KEM_keypair()` and decapsulated
+  the stored ciphertext with it. ML-KEM implicit rejection (FIPS 203) makes
+  `OQS_KEM_decaps()` return success with a pseudorandom secret in that case,
+  so the recovered page key was never the one used at creation, wrong
+  passwords and tampered headers were not detected, and the password did not
+  actually protect the KEM layer. Fixed by deriving the keypair
+  deterministically from the password-derived master key with
+  `OQS_KEM_keypair_derand()`, binding the page/HMAC keys to both the KEM
+  shared secret and the master key, and storing an HKDF key-check value in
+  the header that is verified in constant time on open. `pqc_codec_rekey()`
+  now runs the full key schedule. The header format version is now 1.1.0;
+  1.0.0 headers are refused (they reference a KEM secret key that was never
+  stored and could not be opened before this fix either).
+- Fixed a use-after-free in the `pqc_kem_decapsulate()` error path.
+- `pqc_codec_init_existing()` now bounds-checks the KEM ciphertext and
+  key-check value against the supplied header length.
+- Reported by **Liheng Ji** (Ant Group & Tsinghua University). Thank you.
+
+### Changed
+- liboqs minimum version is now **0.13.0** (`OQS_KEM_keypair_derand`); CI,
+  release workflows and the Dockerfile are updated.
+
+### Added
+- `pqc_kem_keygen_derand()` and the `test/pqc/pqc_codec_test.c` regression
+  test (run in CI).
+
 ## [1.2.0] - 2026-04-01
 
 ### Added — Language Bindings

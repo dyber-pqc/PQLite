@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install liboqs
-RUN git clone --depth 1 --branch 0.12.0 \
+RUN git clone --depth 1 --branch 0.13.0 \
     https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs \
     && cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
        -DCMAKE_INSTALL_PREFIX=/usr/local \

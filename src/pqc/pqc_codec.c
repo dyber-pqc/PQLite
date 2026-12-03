@@ -7,9 +7,16 @@
 ** Hybrid PQC + AES-256-GCM page encryption.
 ** Key hierarchy:
 **   Password → PBKDF2-HMAC-SHA-512 (256K iter) → Master Key
-**   Master Key → ML-KEM encapsulate → Shared Secret
-**   Shared Secret → HKDF-SHA-256("pqlite-page-key") → Page Key
+**   Master Key → HKDF("pqlite-kem-seed") → ML-KEM KeyGen(d, z) → (ek, dk)
+**   ek → ML-KEM encapsulate → Shared Secret + Ciphertext (in header)
+**   Shared Secret || Master Key → HKDF-SHA-256 → Page Key, HMAC Key,
+**                                                Key-Check Value (in header)
 **   Page Key + HKDF(page_number) → Per-Page AES-256-GCM Key + IV
+**
+** The ML-KEM decapsulation key is never stored: it is re-derived from the
+** password on open.  Because ML-KEM decapsulation uses implicit rejection
+** (it never reports failure), the key-check value is what detects a wrong
+** password or a tampered header.
 **
 ** Uses OpenSSL EVP for symmetric crypto (AES-256-GCM, PBKDF2, HKDF, HMAC).
 ** Uses liboqs for ML-KEM key encapsulation.
@@ -208,6 +215,74 @@ done:
 }
 
 /*
+** Deterministically derive the codec's ML-KEM keypair from the
+** password-derived master key and salt.  Replaces any existing keypair.
+**
+** This is what binds the KEM layer to the password: the decapsulation key
+** is a pure function of (password, salt, iterations, algorithm), so it can
+** be re-derived on open and never needs to be written to disk.
+*/
+static int codec_derive_kem_keypair(PqcCodec *codec){
+  uint8_t kem_seed[PQLITE_KEM_SEED_LEN];
+  int rc;
+
+  pqc_kem_keypair_free(&codec->kem_kp);
+
+  rc = hkdf_derive(codec->master_key, 32,
+                     codec->salt, 16,
+                     "pqlite-kem-seed", 15,
+                     kem_seed, sizeof(kem_seed));
+  if( rc == PQC_OK ){
+    rc = pqc_kem_keygen_derand(codec->kem_alg, kem_seed, sizeof(kem_seed),
+                                &codec->kem_kp);
+  }
+  pqc_secure_wipe(kem_seed, sizeof(kem_seed));
+  return rc;
+}
+
+/*
+** Derive the page key, HMAC key and key-check value from the KEM shared
+** secret and the master key (hybrid: both must be correct).
+*/
+static int codec_derive_keys(PqcCodec *codec){
+  uint8_t ikm[64];
+  int rc;
+
+  memcpy(ikm, codec->shared_secret, 32);
+  memcpy(ikm + 32, codec->master_key, 32);
+
+  rc = hkdf_derive(ikm, sizeof(ikm), codec->salt, 16,
+                     "pqlite-page-key", 15,
+                     codec->page_key, 32);
+  if( rc == PQC_OK ){
+    rc = hkdf_derive(ikm, sizeof(ikm), codec->salt, 16,
+                       "pqlite-hmac-key", 15,
+                       codec->hmac_key, 32);
+  }
+  if( rc == PQC_OK ){
+    rc = hkdf_derive(ikm, sizeof(ikm), codec->salt, 16,
+                       "pqlite-key-check", 16,
+                       codec->key_check, PQLITE_KCV_LEN);
+  }
+  pqc_secure_wipe(ikm, sizeof(ikm));
+  return rc;
+}
+
+/*
+** Wipe all derived secrets and mark the codec unusable.  Used on every
+** failed initialization so no partial or wrong key material lingers.
+*/
+static void codec_wipe_secrets(PqcCodec *codec){
+  pqc_kem_keypair_free(&codec->kem_kp);
+  pqc_secure_wipe(codec->master_key, 32);
+  pqc_secure_wipe(codec->shared_secret, 32);
+  pqc_secure_wipe(codec->page_key, 32);
+  pqc_secure_wipe(codec->hmac_key, 32);
+  pqc_secure_wipe(codec->key_check, PQLITE_KCV_LEN);
+  codec->is_encrypted = 0;
+}
+
+/*
 ** Create a new codec context.
 */
 PqcCodec *pqc_codec_new(int page_size, PqcKemAlgorithm kem_alg){
@@ -236,21 +311,28 @@ PqcCodec *pqc_codec_new(int page_size, PqcKemAlgorithm kem_alg){
 **
 ** 1. Generate random salt
 ** 2. Derive master key from password via PBKDF2
-** 3. Generate ML-KEM keypair
+** 3. Derive ML-KEM keypair from the master key (OQS_KEM_keypair_derand)
 ** 4. Encapsulate to get shared secret + ciphertext
-** 5. Derive page key and HMAC key via HKDF
+** 5. Derive page key, HMAC key and key-check value via HKDF
 */
 int pqc_codec_init_new(PqcCodec *codec,
                         const char *password, int pw_len){
   int rc;
   const PqcKemInfo *info;
-  uint8_t ss[32];
-  size_t ct_len, ss_len;
+  size_t ct_len = 0, ss_len = 0;
 
-  if( codec == NULL || password == NULL ) return PQC_ERROR;
+  if( codec == NULL || password == NULL || pw_len < 0 ) return PQC_ERROR;
 
   info = pqc_kem_get_info(codec->kem_alg);
   if( info == NULL ) return PQC_UNSUPPORTED;
+  if( info->ss_len != 32 ) return PQC_UNSUPPORTED;
+
+  codec_wipe_secrets(codec);
+  if( codec->kem_ciphertext ){
+    pqc_secure_free(codec->kem_ciphertext, codec->kem_ct_len);
+    codec->kem_ciphertext = NULL;
+    codec->kem_ct_len = 0;
+  }
 
   /* 1. Generate cryptographically random salt */
   if( RAND_bytes(codec->salt, 16) != 1 ) return PQC_ERROR;
@@ -260,59 +342,56 @@ int pqc_codec_init_new(PqcCodec *codec,
                           codec->salt, 16,
                           codec->pbkdf2_iter,
                           codec->master_key, 32);
-  if( rc != PQC_OK ) return rc;
+  if( rc != PQC_OK ) goto fail;
 
-  /* 3. Generate ML-KEM keypair */
-  rc = pqc_kem_keygen(codec->kem_alg, &codec->kem_kp);
-  if( rc != PQC_OK ) return rc;
+  /* 3. Derive the ML-KEM keypair from the master key (password-bound) */
+  rc = codec_derive_kem_keypair(codec);
+  if( rc != PQC_OK ) goto fail;
 
   /* 4. Encapsulate: produce ciphertext + shared secret */
-  codec->kem_ct_len = info->ct_len;
   codec->kem_ciphertext = (uint8_t *)pqc_secure_alloc(info->ct_len);
-  if( codec->kem_ciphertext == NULL ) return PQC_NOMEM;
+  if( codec->kem_ciphertext == NULL ){ rc = PQC_NOMEM; goto fail; }
+  codec->kem_ct_len = info->ct_len;
 
   rc = pqc_kem_encapsulate(&codec->kem_kp,
                              codec->kem_ciphertext, &ct_len,
-                             ss, &ss_len);
-  if( rc != PQC_OK ) return rc;
+                             codec->shared_secret, &ss_len);
+  if( rc != PQC_OK ) goto fail;
+  if( ct_len != info->ct_len || ss_len != 32 ){ rc = PQC_ERROR; goto fail; }
 
-  memcpy(codec->shared_secret, ss, 32);
-  pqc_secure_wipe(ss, sizeof(ss));
-
-  /* 5. Derive page encryption key and HMAC key from shared secret */
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-page-key", 15,
-                     codec->page_key, 32);
-  if( rc != PQC_OK ) return rc;
-
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-hmac-key", 15,
-                     codec->hmac_key, 32);
-  if( rc != PQC_OK ) return rc;
+  /* 5. Derive page key, HMAC key and key-check value */
+  rc = codec_derive_keys(codec);
+  if( rc != PQC_OK ) goto fail;
 
   codec->is_encrypted = 1;
   return PQC_OK;
+
+fail:
+  codec_wipe_secrets(codec);
+  return rc;
 }
 
 /*
 ** Initialize encryption for an EXISTING database.
 ** Reads the PQLite header from page 1, derives master key from
-** password, uses the stored KEM keypair to decapsulate.
+** password, re-derives the KEM keypair from it, decapsulates, and
+** verifies the key-check value before accepting the keys.
 */
 int pqc_codec_init_existing(PqcCodec *codec,
                               const char *password, int pw_len,
                               const uint8_t *header, int header_len){
   int rc;
   const uint8_t *hdr;
-  uint32_t kem_alg_id, ct_len;
+  uint32_t version, kem_alg_id, ct_len, iter;
   const PqcKemInfo *info;
-  uint8_t ss[32];
-  size_t ss_len;
+  size_t ss_len = 0;
+  uint8_t stored_kcv[PQLITE_KCV_LEN];
 
   if( codec == NULL || password == NULL || header == NULL ) return PQC_ERROR;
-  if( header_len < PQLITE_HDR_OFFSET + PQLITE_HDR_CT_OFF ) return PQC_ERROR;
+  if( pw_len < 0 || header_len < 0 ) return PQC_ERROR;
+  if( (size_t)header_len < (size_t)PQLITE_HDR_OFFSET + PQLITE_HDR_CT_OFF ){
+    return PQC_ERROR;
+  }
 
   hdr = header + PQLITE_HDR_OFFSET;
 
@@ -322,32 +401,58 @@ int pqc_codec_init_existing(PqcCodec *codec,
   }
 
   /* Read header fields */
-  memcpy(codec->salt, hdr + PQLITE_HDR_SALT_OFF, 16);
+  version = ((uint32_t)hdr[PQLITE_HDR_VERSION_OFF] << 24) |
+            ((uint32_t)hdr[PQLITE_HDR_VERSION_OFF+1] << 16) |
+            ((uint32_t)hdr[PQLITE_HDR_VERSION_OFF+2] << 8) |
+            (uint32_t)hdr[PQLITE_HDR_VERSION_OFF+3];
 
   kem_alg_id = ((uint32_t)hdr[PQLITE_HDR_KEM_ALG_OFF] << 24) |
                ((uint32_t)hdr[PQLITE_HDR_KEM_ALG_OFF+1] << 16) |
                ((uint32_t)hdr[PQLITE_HDR_KEM_ALG_OFF+2] << 8) |
                (uint32_t)hdr[PQLITE_HDR_KEM_ALG_OFF+3];
-  codec->kem_alg = (PqcKemAlgorithm)kem_alg_id;
 
-  codec->pbkdf2_iter = ((uint32_t)hdr[PQLITE_HDR_ITER_OFF] << 24) |
-                       ((uint32_t)hdr[PQLITE_HDR_ITER_OFF+1] << 16) |
-                       ((uint32_t)hdr[PQLITE_HDR_ITER_OFF+2] << 8) |
-                       (uint32_t)hdr[PQLITE_HDR_ITER_OFF+3];
+  iter = ((uint32_t)hdr[PQLITE_HDR_ITER_OFF] << 24) |
+         ((uint32_t)hdr[PQLITE_HDR_ITER_OFF+1] << 16) |
+         ((uint32_t)hdr[PQLITE_HDR_ITER_OFF+2] << 8) |
+         (uint32_t)hdr[PQLITE_HDR_ITER_OFF+3];
 
   ct_len = ((uint32_t)hdr[PQLITE_HDR_CT_LEN_OFF] << 24) |
            ((uint32_t)hdr[PQLITE_HDR_CT_LEN_OFF+1] << 16) |
            ((uint32_t)hdr[PQLITE_HDR_CT_LEN_OFF+2] << 8) |
            (uint32_t)hdr[PQLITE_HDR_CT_LEN_OFF+3];
 
-  info = pqc_kem_get_info(codec->kem_alg);
+  /* Headers older than 1.1.0 point at a KEM secret key that was never
+  ** persisted; they cannot be opened. */
+  if( version != PQLITE_HDR_VERSION ) return PQC_UNSUPPORTED;
+
+  info = pqc_kem_get_info((PqcKemAlgorithm)kem_alg_id);
   if( info == NULL ) return PQC_UNSUPPORTED;
+  if( info->ss_len != 32 ) return PQC_UNSUPPORTED;
   if( ct_len != info->ct_len ) return PQC_ERROR;
+  if( iter == 0 || iter > (uint32_t)0x7fffffff ) return PQC_ERROR;
+
+  /* The ciphertext and key-check value must lie inside the buffer */
+  if( (size_t)header_len < (size_t)PQLITE_HDR_OFFSET + PQLITE_HDR_CT_OFF
+                           + (size_t)ct_len + PQLITE_KCV_LEN ){
+    return PQC_ERROR;
+  }
+
+  codec_wipe_secrets(codec);
+  if( codec->kem_ciphertext ){
+    pqc_secure_free(codec->kem_ciphertext, codec->kem_ct_len);
+    codec->kem_ciphertext = NULL;
+    codec->kem_ct_len = 0;
+  }
+
+  codec->kem_alg = (PqcKemAlgorithm)kem_alg_id;
+  codec->pbkdf2_iter = iter;
+  memcpy(codec->salt, hdr + PQLITE_HDR_SALT_OFF, 16);
+  memcpy(stored_kcv, hdr + PQLITE_HDR_CT_OFF + ct_len, PQLITE_KCV_LEN);
 
   /* Read KEM ciphertext */
-  codec->kem_ct_len = ct_len;
   codec->kem_ciphertext = (uint8_t *)pqc_secure_alloc(ct_len);
-  if( codec->kem_ciphertext == NULL ) return PQC_NOMEM;
+  if( codec->kem_ciphertext == NULL ){ rc = PQC_NOMEM; goto fail; }
+  codec->kem_ct_len = ct_len;
   memcpy(codec->kem_ciphertext, hdr + PQLITE_HDR_CT_OFF, ct_len);
 
   /* Derive master key from password */
@@ -355,89 +460,37 @@ int pqc_codec_init_existing(PqcCodec *codec,
                           codec->salt, 16,
                           codec->pbkdf2_iter,
                           codec->master_key, 32);
-  if( rc != PQC_OK ) return rc;
+  if( rc != PQC_OK ) goto fail;
 
-  /*
-  ** For decapsulation, we need the KEM secret key.
-  ** The secret key is derived deterministically from the master key
-  ** using HKDF, then used as seed for ML-KEM keygen.
-  ** This allows password-only recovery without storing the secret key.
-  **
-  ** NOTE: The KEM keypair is regenerated from the master key so the
-  ** user only needs to remember their password. The secret key is
-  ** never stored on disk.
-  */
-  {
-    uint8_t kem_seed[64];
-    rc = hkdf_derive(codec->master_key, 32,
-                       codec->salt, 16,
-                       "pqlite-kem-seed", 15,
-                       kem_seed, 64);
-    if( rc != PQC_OK ){
-      pqc_secure_wipe(kem_seed, sizeof(kem_seed));
-      return rc;
-    }
+  /* Re-derive the same ML-KEM keypair that was used at creation time */
+  rc = codec_derive_kem_keypair(codec);
+  if( rc != PQC_OK ) goto fail;
 
-    /* Use seed to deterministically generate the same KEM keypair */
-    OQS_KEM *kem = OQS_KEM_new(info->name);
-    if( kem == NULL ){
-      pqc_secure_wipe(kem_seed, sizeof(kem_seed));
-      return PQC_UNSUPPORTED;
-    }
-
-    codec->kem_kp.alg = codec->kem_alg;
-    codec->kem_kp.pk_len = kem->length_public_key;
-    codec->kem_kp.sk_len = kem->length_secret_key;
-    codec->kem_kp.public_key = (uint8_t *)pqc_secure_alloc(kem->length_public_key);
-    codec->kem_kp.secret_key = (uint8_t *)pqc_secure_alloc(kem->length_secret_key);
-
-    if( codec->kem_kp.public_key == NULL || codec->kem_kp.secret_key == NULL ){
-      OQS_KEM_free(kem);
-      pqc_secure_wipe(kem_seed, sizeof(kem_seed));
-      return PQC_NOMEM;
-    }
-
-    /* Generate keypair using system CSPRNG.
-    ** NOTE: For password-derived deterministic keygen, a proper
-    ** implementation would use OQS_randombytes_custom_algorithm()
-    ** with a DRBG seeded from kem_seed. For now we use the standard
-    ** random keygen — the KEM ciphertext in the header is what binds
-    ** the password to the shared secret. */
-    OQS_STATUS orc = OQS_KEM_keypair(kem, codec->kem_kp.public_key,
-                                       codec->kem_kp.secret_key);
-    OQS_KEM_free(kem);
-    pqc_secure_wipe(kem_seed, sizeof(kem_seed));
-
-    if( orc != OQS_SUCCESS ) return PQC_ERROR;
-  }
-
-  /* Decapsulate to recover shared secret */
+  /* Decapsulate to recover shared secret.  NOTE: success here does not
+  ** mean the secret is right (ML-KEM implicit rejection). */
   rc = pqc_kem_decapsulate(&codec->kem_kp,
                              codec->kem_ciphertext, codec->kem_ct_len,
-                             ss, &ss_len);
-  if( rc != PQC_OK ){
-    pqc_secure_wipe(ss, sizeof(ss));
-    return PQC_DECRYPT_FAIL;
+                             codec->shared_secret, &ss_len);
+  if( rc != PQC_OK || ss_len != 32 ){ rc = PQC_DECRYPT_FAIL; goto fail; }
+
+  rc = codec_derive_keys(codec);
+  if( rc != PQC_OK ) goto fail;
+
+  /* Explicit key confirmation: rejects a wrong password, a tampered KEM
+  ** ciphertext, or tampered header parameters. */
+  if( pqc_secure_memcmp(codec->key_check, stored_kcv, PQLITE_KCV_LEN) != 0 ){
+    rc = PQC_DECRYPT_FAIL;
+    goto fail;
   }
 
-  memcpy(codec->shared_secret, ss, 32);
-  pqc_secure_wipe(ss, sizeof(ss));
-
-  /* Derive page key and HMAC key */
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-page-key", 15,
-                     codec->page_key, 32);
-  if( rc != PQC_OK ) return rc;
-
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-hmac-key", 15,
-                     codec->hmac_key, 32);
-  if( rc != PQC_OK ) return rc;
-
+  pqc_secure_wipe(stored_kcv, sizeof(stored_kcv));
   codec->is_encrypted = 1;
   return PQC_OK;
+
+fail:
+  pqc_secure_wipe(stored_kcv, sizeof(stored_kcv));
+  codec_wipe_secrets(codec);
+  return rc;
 }
 
 /*
@@ -567,11 +620,14 @@ int pqc_codec_write_header(PqcCodec *codec, uint8_t *page1){
   /* Magic */
   memcpy(hdr + PQLITE_HDR_MAGIC_OFF, PQLITE_MAGIC, PQLITE_MAGIC_LEN);
 
-  /* Version: 1.0.0 → 0x00010000 */
-  hdr[PQLITE_HDR_VERSION_OFF]   = 0x00;
-  hdr[PQLITE_HDR_VERSION_OFF+1] = 0x01;
-  hdr[PQLITE_HDR_VERSION_OFF+2] = 0x00;
-  hdr[PQLITE_HDR_VERSION_OFF+3] = 0x00;
+  /* Header format version (big-endian) */
+  {
+    uint32_t ver = PQLITE_HDR_VERSION;
+    hdr[PQLITE_HDR_VERSION_OFF]   = (uint8_t)((ver >> 24) & 0xFF);
+    hdr[PQLITE_HDR_VERSION_OFF+1] = (uint8_t)((ver >> 16) & 0xFF);
+    hdr[PQLITE_HDR_VERSION_OFF+2] = (uint8_t)((ver >> 8) & 0xFF);
+    hdr[PQLITE_HDR_VERSION_OFF+3] = (uint8_t)(ver & 0xFF);
+  }
 
   /* Flags */
   {
@@ -612,56 +668,67 @@ int pqc_codec_write_header(PqcCodec *codec, uint8_t *page1){
     hdr[PQLITE_HDR_CT_LEN_OFF+3] = (uint8_t)(cl & 0xFF);
   }
 
-  /* KEM ciphertext */
-  if( codec->kem_ciphertext && codec->kem_ct_len > 0 ){
-    memcpy(hdr + PQLITE_HDR_CT_OFF, codec->kem_ciphertext, codec->kem_ct_len);
+  /* KEM ciphertext, followed by the key-check value */
+  if( codec->kem_ciphertext == NULL || codec->kem_ct_len == 0 ){
+    return PQC_ERROR;
   }
+  memcpy(hdr + PQLITE_HDR_CT_OFF, codec->kem_ciphertext, codec->kem_ct_len);
+  memcpy(hdr + PQLITE_HDR_CT_OFF + codec->kem_ct_len,
+         codec->key_check, PQLITE_KCV_LEN);
 
   return PQC_OK;
 }
 
 /*
-** Re-encrypt with a new password.
+** Re-key with a new password.
+**
+** Runs the complete new-database key schedule (fresh salt, new master
+** key, new password-derived ML-KEM keypair, fresh encapsulation) into a
+** scratch codec and only swaps it in on success, so a failure leaves the
+** existing keys untouched.  The caller must rewrite the header with
+** pqc_codec_write_header() afterwards.
 */
 int pqc_codec_rekey(PqcCodec *codec,
                       const char *new_password, int new_pw_len){
-  uint8_t new_master_key[32];
-  uint8_t new_salt[16];
+  PqcCodec *fresh;
   int rc;
 
   if( codec == NULL || new_password == NULL ) return PQC_ERROR;
 
-  /* Generate new salt */
-  if( RAND_bytes(new_salt, 16) != 1 ) return PQC_ERROR;
+  fresh = pqc_codec_new(codec->page_size, codec->kem_alg);
+  if( fresh == NULL ) return PQC_NOMEM;
+  fresh->pbkdf2_iter = codec->pbkdf2_iter;
 
-  /* Derive new master key */
-  rc = derive_master_key(new_password, new_pw_len,
-                          new_salt, 16,
-                          codec->pbkdf2_iter,
-                          new_master_key, 32);
+  rc = pqc_codec_init_new(fresh, new_password, new_pw_len);
   if( rc != PQC_OK ){
-    pqc_secure_wipe(new_master_key, 32);
+    pqc_codec_free(fresh);
     return rc;
   }
 
-  /* Update codec with new key material */
-  memcpy(codec->master_key, new_master_key, 32);
-  memcpy(codec->salt, new_salt, 16);
-  pqc_secure_wipe(new_master_key, 32);
-  pqc_secure_wipe(new_salt, 16);
+  /* Swap key material: codec takes the new keys, fresh takes the old
+  ** ones and wipes them in pqc_codec_free(). */
+  {
+    PqcKemKeypair kp = codec->kem_kp;
+    uint8_t *ct = codec->kem_ciphertext;
+    size_t ct_len = codec->kem_ct_len;
 
-  /* Re-derive page keys from existing shared secret + new salt */
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-page-key", 15,
-                     codec->page_key, 32);
-  if( rc != PQC_OK ) return rc;
+    codec->kem_kp = fresh->kem_kp;
+    codec->kem_ciphertext = fresh->kem_ciphertext;
+    codec->kem_ct_len = fresh->kem_ct_len;
+    fresh->kem_kp = kp;
+    fresh->kem_ciphertext = ct;
+    fresh->kem_ct_len = ct_len;
+  }
+  memcpy(codec->master_key, fresh->master_key, 32);
+  memcpy(codec->shared_secret, fresh->shared_secret, 32);
+  memcpy(codec->page_key, fresh->page_key, 32);
+  memcpy(codec->hmac_key, fresh->hmac_key, 32);
+  memcpy(codec->key_check, fresh->key_check, PQLITE_KCV_LEN);
+  memcpy(codec->salt, fresh->salt, 16);
+  codec->is_encrypted = 1;
 
-  rc = hkdf_derive(codec->shared_secret, 32,
-                     codec->salt, 16,
-                     "pqlite-hmac-key", 15,
-                     codec->hmac_key, 32);
-  return rc;
+  pqc_codec_free(fresh);
+  return PQC_OK;
 }
 
 /*
@@ -693,6 +760,7 @@ void pqc_codec_free(PqcCodec *codec){
   pqc_secure_wipe(codec->shared_secret, 32);
   pqc_secure_wipe(codec->page_key, 32);
   pqc_secure_wipe(codec->hmac_key, 32);
+  pqc_secure_wipe(codec->key_check, PQLITE_KCV_LEN);
   pqc_secure_wipe(codec->salt, 16);
 
   pqc_secure_free(codec, sizeof(PqcCodec));

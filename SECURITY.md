@@ -20,6 +20,15 @@ responsibly:
 We will acknowledge receipt within 48 hours and provide an initial
 assessment within 7 business days.
 
+## Acknowledgments
+
+We thank the following researchers for responsibly disclosing security
+issues in PQLite:
+
+- **Liheng Ji** (Ant Group & Tsinghua University) — ML-KEM keypair in the
+  encryption codec not bound to the password, with decapsulation success
+  relied on as proof of a correct key (fixed in the release after 1.2.0).
+
 ## Cryptographic Standards
 
 PQLite implements the following NIST-standardized algorithms:

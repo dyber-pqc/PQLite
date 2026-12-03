@@ -8,8 +8,10 @@
 ** post-quantum + classical key hierarchy:
 **
 **   Password → PBKDF2-HMAC-SHA-512 → Master Key (32 bytes)
+**            → HKDF + ML-KEM KeyGen(d, z) (deterministic) → KEM keypair
 **            → ML-KEM encapsulate   → KEM Shared Secret
-**            → HKDF-SHA-256         → Per-Page AES-256-GCM Keys
+**            → HKDF-SHA-256(SS || Master Key) → Per-Page AES-256-GCM Keys
+**                                             + header key-check value
 **
 ** Each page is encrypted independently with AES-256-GCM providing
 ** both confidentiality and authenticated encryption (tamper detection).
@@ -45,6 +47,25 @@
 #define PQLITE_HDR_ITER_OFF     36   /* 4 bytes: PBKDF2 iterations */
 #define PQLITE_HDR_CT_LEN_OFF   40   /* 4 bytes: KEM ciphertext length */
 #define PQLITE_HDR_CT_OFF       44   /* Variable: KEM ciphertext */
+/* Immediately after the KEM ciphertext (offset PQLITE_HDR_CT_OFF + ct_len):
+** PQLITE_KCV_LEN bytes of key-check value. */
+
+/*
+** Header format version written by this code (big-endian 0xMMmmpppp).
+** 1.1.0 binds the ML-KEM keypair to the password and adds the key-check
+** value.  Earlier 1.0.0 headers referenced an ML-KEM secret key that was
+** never persisted and cannot be opened.
+*/
+#define PQLITE_HDR_VERSION      0x00010100
+
+/* Key-check value: HKDF output proving the recovered keys are correct.
+** Needed because ML-KEM decapsulation never reports failure (implicit
+** rejection), so a wrong password or tampered ciphertext must be
+** detected explicitly. */
+#define PQLITE_KCV_LEN          32
+
+/* Lengths of the KEM key-derivation seed (ML-KEM d || z). */
+#define PQLITE_KEM_SEED_LEN     64
 
 /* Feature flags */
 #define PQLITE_FLAG_ENCRYPTED      0x00000001
@@ -74,6 +95,7 @@ typedef struct PqcCodec {
   uint8_t shared_secret[32];     /* KEM shared secret */
   uint8_t page_key[32];          /* HKDF-derived base page encryption key */
   uint8_t hmac_key[32];          /* HKDF-derived HMAC key */
+  uint8_t key_check[PQLITE_KCV_LEN]; /* Key-check value stored in header */
 
   /* Header data */
   uint8_t salt[16];              /* PBKDF2 salt */
@@ -100,8 +122,9 @@ PqcCodec *pqc_codec_new(int page_size, PqcKemAlgorithm kem_alg);
 
 /*
 ** Initialize encryption for a new database (first-time setup).
-** Generates salt, derives master key from password, generates KEM
-** keypair, encapsulates to get shared secret, derives page keys.
+** Generates salt, derives master key from password, derives the ML-KEM
+** keypair deterministically from the master key, encapsulates to get the
+** shared secret, derives page keys and the key-check value.
 **
 ** @param codec       Codec context
 ** @param password    User password (UTF-8)
@@ -114,7 +137,9 @@ int pqc_codec_init_new(PqcCodec *codec,
 /*
 ** Initialize encryption for an existing database.
 ** Reads header from page 1, derives master key from password,
-** decapsulates KEM ciphertext to recover shared secret, derives page keys.
+** re-derives the ML-KEM keypair from it, decapsulates the KEM ciphertext
+** to recover the shared secret, derives page keys, and verifies the
+** stored key-check value (wrong password / tampered header → fail).
 **
 ** @param codec       Codec context
 ** @param password    User password

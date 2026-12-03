@@ -40,6 +40,21 @@ typedef struct PqcKemKeypair {
 int pqc_kem_keygen(PqcKemAlgorithm alg, PqcKemKeypair *kp);
 
 /*
+** Deterministically derive an ML-KEM keypair from a secret seed
+** (OQS_KEM_keypair_derand, liboqs >= 0.13.0).  The same seed always
+** produces the same keypair.
+**
+** @param alg       Which ML-KEM variant
+** @param seed      Secret seed (64 bytes for ML-KEM)
+** @param seed_len  Must equal the algorithm's keypair seed length
+** @param kp        Output keypair (caller must later call pqc_kem_keypair_free)
+** @return PQC_OK on success
+*/
+int pqc_kem_keygen_derand(PqcKemAlgorithm alg,
+                           const uint8_t *seed, size_t seed_len,
+                           PqcKemKeypair *kp);
+
+/*
 ** Encapsulate: generate a shared secret and ciphertext from a public key.
 **
 ** The ciphertext can be stored alongside the encrypted database and
@@ -66,6 +81,11 @@ int pqc_kem_encapsulate(const PqcKemKeypair *kp,
 ** @param shared_secret   Output buffer for recovered shared secret
 ** @param ss_len          Output: shared secret length
 ** @return PQC_OK on success, PQC_DECRYPT_FAIL on decapsulation failure
+**
+** NOTE: PQC_OK does not prove the shared secret is correct.  ML-KEM's
+** implicit rejection returns a pseudorandom secret for a tampered
+** ciphertext or the wrong secret key; callers must verify the derived
+** key explicitly (e.g. with a key-check value).
 */
 int pqc_kem_decapsulate(const PqcKemKeypair *kp,
                          const uint8_t *ciphertext, size_t ct_len,

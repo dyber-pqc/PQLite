@@ -18,6 +18,12 @@
 #include <oqs/oqs.h>
 #include <string.h>
 
+/* OQS_KEM_keypair_derand() first appeared in liboqs 0.13.0. */
+#if !defined(OQS_VERSION_MAJOR) || \
+    (OQS_VERSION_MAJOR == 0 && OQS_VERSION_MINOR < 13)
+# error "PQLite requires liboqs >= 0.13.0 (OQS_KEM_keypair_derand)"
+#endif
+
 /*
 ** Generate a new ML-KEM keypair using liboqs.
 **
@@ -56,6 +62,63 @@ int pqc_kem_keygen(PqcKemAlgorithm alg, PqcKemKeypair *kp){
 
   /* Generate the keypair — this is the real ML-KEM keygen from liboqs */
   rc = OQS_KEM_keypair(kem, kp->public_key, kp->secret_key);
+  if( rc != OQS_SUCCESS ){
+    pqc_secure_free(kp->public_key, kem->length_public_key);
+    pqc_secure_free(kp->secret_key, kem->length_secret_key);
+    OQS_KEM_free(kem);
+    memset(kp, 0, sizeof(*kp));
+    return PQC_ERROR;
+  }
+
+  kp->alg = alg;
+  kp->pk_len = kem->length_public_key;
+  kp->sk_len = kem->length_secret_key;
+  OQS_KEM_free(kem);
+  return PQC_OK;
+}
+
+/*
+** Deterministically derive an ML-KEM keypair from a seed (FIPS 203
+** ML-KEM.KeyGen_internal(d, z)) via OQS_KEM_keypair_derand().
+**
+** The same seed always yields the same keypair, which lets the database
+** codec re-derive its decapsulation key from the user's password instead
+** of storing it.  seed_len must equal the algorithm's keypair seed length
+** (64 bytes for every ML-KEM parameter set).  The seed is secret.
+*/
+int pqc_kem_keygen_derand(PqcKemAlgorithm alg,
+                           const uint8_t *seed, size_t seed_len,
+                           PqcKemKeypair *kp){
+  OQS_KEM *kem = NULL;
+  const PqcKemInfo *info;
+  OQS_STATUS rc;
+
+  if( kp == NULL ) return PQC_ERROR;
+  memset(kp, 0, sizeof(*kp));
+  if( seed == NULL ) return PQC_ERROR;
+
+  info = pqc_kem_get_info(alg);
+  if( info == NULL ) return PQC_UNSUPPORTED;
+
+  kem = OQS_KEM_new(info->name);
+  if( kem == NULL ) return PQC_UNSUPPORTED;
+
+  if( kem->length_keypair_seed == 0 || seed_len != kem->length_keypair_seed ){
+    OQS_KEM_free(kem);
+    return PQC_ERROR;
+  }
+
+  kp->public_key = (uint8_t *)pqc_secure_alloc(kem->length_public_key);
+  kp->secret_key = (uint8_t *)pqc_secure_alloc(kem->length_secret_key);
+  if( kp->public_key == NULL || kp->secret_key == NULL ){
+    pqc_secure_free(kp->public_key, kem->length_public_key);
+    pqc_secure_free(kp->secret_key, kem->length_secret_key);
+    OQS_KEM_free(kem);
+    memset(kp, 0, sizeof(*kp));
+    return PQC_NOMEM;
+  }
+
+  rc = OQS_KEM_keypair_derand(kem, kp->public_key, kp->secret_key, seed);
   if( rc != OQS_SUCCESS ){
     pqc_secure_free(kp->public_key, kem->length_public_key);
     pqc_secure_free(kp->secret_key, kem->length_secret_key);
@@ -139,13 +202,18 @@ int pqc_kem_decapsulate(const PqcKemKeypair *kp,
   if( kem == NULL ) return PQC_UNSUPPORTED;
 
   /* Real ML-KEM decapsulation.
-  ** If the ciphertext was tampered with, ML-KEM's implicit rejection
-  ** mechanism returns a pseudorandom value (not the real shared secret),
-  ** which will cause decryption to fail with garbled output. */
+  **
+  ** IMPORTANT: OQS_SUCCESS does NOT mean the shared secret is correct.
+  ** ML-KEM uses implicit rejection (FIPS 203): a tampered ciphertext or a
+  ** non-matching secret key still "succeeds" and yields a pseudorandom
+  ** value.  Callers must confirm the recovered key explicitly (see the
+  ** key-check value in pqc_codec.c) before trusting it. */
   rc = OQS_KEM_decaps(kem, shared_secret, ciphertext, kp->secret_key);
   if( rc != OQS_SUCCESS ){
-    OQS_KEM_free(kem);
+    /* Wipe before freeing the context: length_shared_secret is read
+    ** from the OQS_KEM object, which must still be valid here. */
     pqc_secure_wipe(shared_secret, kem->length_shared_secret);
+    OQS_KEM_free(kem);
     return PQC_DECRYPT_FAIL;
   }
 

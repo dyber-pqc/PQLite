@@ -37,7 +37,7 @@ jobs:
       - name: Install liboqs
         if: matrix.pqc == 'ON'
         run: |
-          git clone --depth 1 --branch 0.12.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+          git clone --depth 1 --branch 0.13.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
           cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
             -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON \
             -DOQS_BUILD_ONLY_LIB=ON
@@ -79,6 +79,17 @@ jobs:
           echo "PRAGMA pqc_cipher;" | ./build/pqlite3 :memory:
           echo "SELECT pqc_version();" | ./build/pqlite3 :memory:
           echo "SELECT pqc_algorithm_info('ml-kem-768');" | ./build/pqlite3 :memory:
+
+      - name: PQC codec key-schedule test
+        if: matrix.pqc == 'ON'
+        run: |
+          OSSL_PREFIX=$( (brew --prefix openssl@3 2>/dev/null) || echo /usr )
+          cc -DPQLITE_ENABLE_PQC -Isrc/pqc -I/usr/local/include \
+            -I"$OSSL_PREFIX/include" -L/usr/local/lib -L"$OSSL_PREFIX/lib" \
+            -Wl,-rpath,/usr/local/lib -o pqc_codec_test \
+            test/pqc/pqc_codec_test.c src/pqc/pqc_codec.c src/pqc/pqc_kem.c \
+            src/pqc/pqc_mem.c src/pqc/pqc_common.c -loqs -lcrypto
+          ./pqc_codec_test
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
