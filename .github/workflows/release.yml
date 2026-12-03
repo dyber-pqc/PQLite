@@ -20,7 +20,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             artifact: pqlite3-linux-x86_64
-          - os: macos-14
+          - os: macos-15
             artifact: pqlite3-macos-arm64
 
     steps:
