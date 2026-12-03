@@ -3984,23 +3984,17 @@ static int walWriteOneFrame(
   /* PQLite: Encrypt page data before writing to WAL.
   ** In WAL mode, the pager write hook is not used — frames are written
   ** directly to the WAL file. We encrypt the page data here using the
-  ** same codec attached to the pager.
-  **
-  ** We use a static scratch buffer to avoid modifying the page cache.
-  ** The encrypted data is passed to walEncodeFrame and walWriteToLog. */
+  ** same codec attached to the pager.  The page cache is never modified;
+  ** the ciphertext is checksummed and written by walEncodeFrame and
+  ** walWriteToLog. */
   if( p->pWal->pPqcCodec ){
-    extern int pqc_codec_encrypt_page(void*, unsigned int, unsigned char*, int);
-    /* Use the page's own data copy since walWriteToLog doesn't modify it.
-    ** We encrypt into a temporary buffer allocated on the stack for
-    ** typical page sizes, or heap for larger pages. */
-    int szPage = p->szPage;
-    unsigned char *pEnc = (unsigned char*)sqlite3_malloc(szPage);
-    if( pEnc ){
-      memcpy(pEnc, pData, szPage);
-      pqc_codec_encrypt_page(p->pWal->pPqcCodec, pPage->pgno, pEnc, szPage);
-      pData = pEnc;
-    }
-    /* Note: pEnc is freed after walWriteToLog below */
+    /* Encrypt into a codec-owned buffer (fresh random IV per frame).
+    ** Never fall back to writing the plaintext page. */
+    extern const unsigned char *pqc_codec_encrypt_copy(
+        void*, unsigned int, const unsigned char*, int);
+    pData = (void*)pqc_codec_encrypt_copy(p->pWal->pPqcCodec, pPage->pgno,
+                 (const unsigned char*)pPage->pData, p->szPage);
+    if( pData==0 ) return SQLITE_IOERR_WRITE;
   }
 #endif
 
@@ -4010,13 +4004,6 @@ static int walWriteOneFrame(
     /* Write the page data */
     rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
   }
-
-#ifdef PQLITE_ENABLE_PQC
-  /* Free the encrypted page buffer if we allocated one */
-  if( pData != pPage->pData ){
-    sqlite3_free(pData);
-  }
-#endif
 
   return rc;
 }

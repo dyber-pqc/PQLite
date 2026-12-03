@@ -75,6 +75,7 @@ set(PQC_SOURCES
   src/pqc/pqc_sig.c
   # Transparent Database Encryption
   src/pqc/pqc_codec.c
+  src/pqc/pqc_vfs.c
   # Integrity & Signing
   src/pqc/pqc_integrity.c
   src/pqc/pqc_wal_sign.c

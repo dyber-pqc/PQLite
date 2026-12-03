@@ -407,8 +407,145 @@ static int tableSkipIntegrityCheck(const Table *pTab, const Table *pObjTab){
   }
 }
 
+#ifdef PQLITE_ENABLE_PQC
 /*
-** Process a pragma statement. 
+** PQLite: keying and rekeying an encrypted database.
+**
+** An encrypted database file is [4 KiB PQLite header][SQLite image]; the
+** "pqlite" VFS (src/pqc/pqc_vfs.c) hides the header from the pager.
+** Every page reserves PQLITE_PAGE_RESERVE_BYTES for its IV and GCM tag.
+*/
+#include "pqc/pqc_vfs.h"
+
+#define PQLITE_PAGE_RESERVE_BYTES 32   /* must match PQLITE_PAGE_RESERVE */
+#define PQLITE_HDR_BYTES        4096   /* must match PQLITE_FILE_HDR_SIZE */
+#define PQLITE_KEM_ML_KEM_768      1   /* PqcKemAlgorithm default */
+#define PQLITE_RC_UNSUPPORTED    (-3)  /* PQC_UNSUPPORTED */
+
+extern void *pqc_codec_new(int, int);
+extern int pqc_codec_init_new(void*, const char*, int);
+extern int pqc_codec_init_existing(void*, const char*, int,
+                                   const unsigned char*, int);
+extern int pqc_codec_write_header(void*, unsigned char*);
+extern int pqc_codec_rekey(void*, const char*, int);
+extern void pqc_codec_rekey_finish(void*);
+extern void pqc_codec_free(void*);
+extern void pqlitePagerSetCodec(Pager*, void*);
+extern void *pqlitePagerGetCodec(Pager*);
+
+/* Persist the codec's current header image through the VFS shim. */
+static int pqliteWriteHeader(sqlite3_file *fd, void *pCodec){
+  unsigned char *aHdr = (unsigned char*)sqlite3_malloc(PQLITE_HDR_BYTES);
+  int rc;
+  if( aHdr==0 ) return SQLITE_NOMEM;
+  rc = pqc_codec_write_header(pCodec, aHdr) ? SQLITE_ERROR
+         : sqlite3OsFileControl(fd, PQLITE_FCNTL_WRITE_HDR, aHdr);
+  sqlite3_free(aHdr);
+  return rc;
+}
+
+/*
+** PRAGMA pqc_key: open an existing encrypted database, or turn a new
+** (empty) database into an encrypted one.  Returns 0 on success or a
+** static error message.
+*/
+static const char *pqlitePragmaKey(Btree *pBt, const char *zKey){
+  Pager *pPager = sqlite3BtreePager(pBt);
+  sqlite3_file *fd = sqlite3PagerFile(pPager);
+  PqliteVfsInfo info;
+  void *pCodec;
+  int nKey = sqlite3Strlen30(zKey);
+  int rc;
+
+  if( sqlite3PagerIsMemdb(pPager) || fd==0 || fd->pMethods==0 ){
+    return "PQLite: encryption requires an on-disk database";
+  }
+  if( sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_NONE ){
+    return "PQLite: PRAGMA pqc_key must be run outside a transaction";
+  }
+  memset(&info, 0, sizeof(info));
+  if( sqlite3OsFileControl(fd, PQLITE_FCNTL_INFO, &info)!=SQLITE_OK
+   || !info.isMainDb ){
+    return "PQLite: database was not opened through the pqlite VFS";
+  }
+
+  pCodec = pqc_codec_new(sqlite3BtreeGetPageSize(pBt), PQLITE_KEM_ML_KEM_768);
+  if( pCodec==0 ) return "PQLite: out of memory";
+
+  if( info.isEncrypted ){
+    if( sqlite3BtreeGetRequestedReserve(pBt)<PQLITE_PAGE_RESERVE_BYTES ){
+      pqc_codec_free(pCodec);
+      return "PQLite: encrypted database has invalid reserved-bytes setting";
+    }
+    rc = pqc_codec_init_existing(pCodec, zKey, nKey, info.hdr, info.nHdr);
+    if( rc ){
+      pqc_codec_free(pCodec);
+      return rc==PQLITE_RC_UNSUPPORTED
+          ? "PQLite: unsupported encryption header version"
+          : "PQLite: wrong key or corrupted encryption header";
+    }
+  }else{
+    if( info.rawSize!=0 ){
+      pqc_codec_free(pCodec);
+      return "PQLite: cannot encrypt a database that already has content; "
+             "set PRAGMA pqc_key on a new, empty database";
+    }
+    /* Reserve per-page room for the random IV + GCM tag before page 1 is
+    ** first written. */
+    if( sqlite3BtreeSetPageSize(pBt, 0, PQLITE_PAGE_RESERVE_BYTES, 0)
+     || sqlite3BtreeGetRequestedReserve(pBt)<PQLITE_PAGE_RESERVE_BYTES ){
+      pqc_codec_free(pCodec);
+      return "PQLite: could not reserve page space for encryption";
+    }
+    rc = pqc_codec_init_new(pCodec, zKey, nKey);
+    if( rc==0 ) rc = pqliteWriteHeader(fd, pCodec);
+    if( rc ){
+      pqc_codec_free(pCodec);
+      return "PQLite: could not initialize encryption";
+    }
+  }
+
+  pqlitePagerSetCodec(pPager, pCodec);
+  return 0;
+}
+
+/*
+** PRAGMA pqc_rekey: change the password.  The data-encryption key is
+** unchanged, so no pages are rewritten; a new key slot is written, then
+** the old slot is erased.
+*/
+static const char *pqlitePragmaRekey(Btree *pBt, const char *zKey){
+  Pager *pPager = sqlite3BtreePager(pBt);
+  sqlite3_file *fd = sqlite3PagerFile(pPager);
+  void *pCodec = pqlitePagerGetCodec(pPager);
+  const char *zErr = 0;
+  int rc;
+
+  if( pCodec==0 ) return "PQLite: no encryption key set";
+  if( sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_NONE ){
+    return "PQLite: PRAGMA pqc_rekey must be run outside a transaction";
+  }
+  /* Hold an exclusive lock so no other connection reads the header mid-way */
+  rc = sqlite3BtreeBeginTrans(pBt, 2, 0);
+  if( rc ) return "PQLite: could not lock the database for rekey";
+
+  if( pqc_codec_rekey(pCodec, zKey, sqlite3Strlen30(zKey)) ){
+    zErr = "PQLite: rekey failed";
+  }else if( pqliteWriteHeader(fd, pCodec) ){
+    zErr = "PQLite: could not write the new encryption header";
+  }else{
+    pqc_codec_rekey_finish(pCodec);
+    if( pqliteWriteHeader(fd, pCodec) ){
+      zErr = "PQLite: new key written, but erasing the old key slot failed";
+    }
+  }
+  sqlite3BtreeCommit(pBt);
+  return zErr;
+}
+#endif /* PQLITE_ENABLE_PQC */
+
+/*
+** Process a pragma statement.
 **
 ** Pragmas are of this form:
 **
@@ -516,8 +653,14 @@ void sqlite3Pragma(
   ** Copyright (c) 2025-2026 Dyber, Inc.
   **
   ** These pragmas are handled before the standard pragma lookup because
-  ** they are not registered in the auto-generated pragma table.
+  ** they are not registered in the auto-generated pragma table, so they
+  ** must declare their single result column themselves (otherwise the
+  ** values they return are invisible to callers).
   */
+  if( sqlite3_strnicmp(zLeft, "pqc_", 4)==0 ){
+    sqlite3VdbeSetNumCols(v, 1);
+    sqlite3VdbeSetColName(v, 0, COLNAME_NAME, zLeft, SQLITE_TRANSIENT);
+  }
   if( sqlite3_stricmp(zLeft, "pqc_version")==0 ){
     /* PRAGMA pqc_version; — Return the PQLite version string */
     extern const char *pqc_version(void);
@@ -545,41 +688,28 @@ void sqlite3Pragma(
   }
   if( sqlite3_stricmp(zLeft, "pqc_key")==0 ){
     /* PRAGMA pqc_key='password';
-    ** Main entry point for PQLite database encryption.
-    ** Derives master key from password via PBKDF2-HMAC-SHA-512,
-    ** generates/loads ML-KEM keypair, encapsulates to get shared secret,
-    ** derives page keys via HKDF-SHA-256, and attaches the encryption
-    ** codec to the pager for transparent page-level encryption.
+    ** Main entry point for PQLite database encryption.  On a new, empty
+    ** database it creates the encryption header and reserves per-page
+    ** space; on an encrypted database it unlocks the stored data key.
+    ** Must be the first statement on the connection.  A wrong key is an
+    ** error, not a silent success.
+    **
+    ** PRAGMA pqc_key;  — reports "encrypted" / "not encrypted".
     */
-    extern void *pqc_codec_new(int, int);
-    extern int pqc_codec_init_new(void*, const char*, int);
-    extern void pqc_codec_free(void*);
-    extern void pqlitePagerSetCodec(Pager*, void*);
-    extern void *pqlitePagerGetCodec(Pager*);
-
     if( zRight && pDb->pBt ){
       Pager *pPager = sqlite3BtreePager(pDb->pBt);
-      void *pCodec = pqlitePagerGetCodec(pPager);
-
-      if( pCodec==0 ){
-        /* First time — create new codec and initialize with password */
-        int pageSize = sqlite3BtreeGetPageSize(pDb->pBt);
-        pCodec = pqc_codec_new(pageSize, /*PQC_KEM_ML_KEM_768*/ 1);
-        if( pCodec ){
-          int pqcRc = pqc_codec_init_new(pCodec, zRight, (int)strlen(zRight));
-          if( pqcRc==0 ){
-            pqlitePagerSetCodec(pPager, pCodec);
-            returnSingleText(v, "ok");
-          }else{
-            pqc_codec_free(pCodec);
-            returnSingleText(v, "error: key derivation failed");
-          }
-        }else{
-          returnSingleText(v, "error: codec allocation failed");
-        }
-      }else{
+      if( iDb==1 ){
+        sqlite3ErrorMsg(pParse, "PQLite: the temp database cannot be keyed");
+      }else if( pqlitePagerGetCodec(pPager) ){
         /* Codec already attached — key already set */
         returnSingleText(v, "ok");
+      }else{
+        const char *zErr = pqlitePragmaKey(pDb->pBt, zRight);
+        if( zErr ){
+          sqlite3ErrorMsg(pParse, "%s", zErr);
+        }else{
+          returnSingleText(v, "ok");
+        }
       }
     }else if( !zRight ){
       /* Query: is a key set? */
@@ -595,20 +725,15 @@ void sqlite3Pragma(
   }
   if( sqlite3_stricmp(zLeft, "pqc_rekey")==0 ){
     /* PRAGMA pqc_rekey='new_password';
-    ** Re-encrypt the database with a new password.
-    ** Requires that pqc_key was already set.
+    ** Change the password of an encrypted database.  Requires that
+    ** pqc_key was already set on this connection.
     */
-    extern void *pqlitePagerGetCodec(Pager*);
-    extern int pqc_codec_rekey(void*, const char*, int);
-
     if( zRight && pDb->pBt ){
-      Pager *pPager = sqlite3BtreePager(pDb->pBt);
-      void *pCodec = pqlitePagerGetCodec(pPager);
-      if( pCodec ){
-        int pqcRc = pqc_codec_rekey(pCodec, zRight, (int)strlen(zRight));
-        returnSingleText(v, pqcRc==0 ? "ok" : "error: rekey failed");
+      const char *zErr = pqlitePragmaRekey(pDb->pBt, zRight);
+      if( zErr ){
+        sqlite3ErrorMsg(pParse, "%s", zErr);
       }else{
-        returnSingleText(v, "error: no encryption key set");
+        returnSingleText(v, "ok");
       }
     }
     goto pragma_out;

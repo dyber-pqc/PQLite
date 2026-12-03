@@ -25,9 +25,8 @@ assessment within 7 business days.
 We thank the following researchers for responsibly disclosing security
 issues in PQLite:
 
-- **Liheng Ji** (Ant Group & Tsinghua University) — ML-KEM keypair in the
-  encryption codec not bound to the password, with decapsulation success
-  relied on as proof of a correct key (fixed in the release after 1.2.0).
+- **Liheng Ji** (Ant Group & Tsinghua University) â€” use-after-free in
+  the `pqc_kem_decapsulate()` error path (fixed in the release after 1.2.0).
 
 ## Cryptographic Standards
 
@@ -58,6 +57,15 @@ PQLite implements the following NIST-standardized algorithms:
 - **Password brute-force**: PBKDF2 with 256,000 iterations
 
 ### Not Protected Against
+
+- **Unencrypted temporary files**: temp tables, the `VACUUM` scratch
+  database and backup targets are not encrypted (use
+  `PRAGMA temp_store=MEMORY`)
+- **Page rollback**: an attacker with write access to the file can replace
+  a page with an older encrypted version of the same page
+- **Old key holders after rekey**: `pqc_rekey` rewraps the data key; it
+  does not re-encrypt pages, so a prior copy of the file remains readable
+  with its old password
 
 - **Side-channel attacks on the host**: PQLite does not protect
   against a compromised host OS or hypervisor

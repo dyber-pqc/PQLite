@@ -318,6 +318,14 @@ int sqlite3_initialize(void){
     if( rc==SQLITE_OK ){
       sqlite3MemoryBarrier();
       sqlite3GlobalConfig.isInit = 1;
+#ifdef PQLITE_ENABLE_PQC
+      {
+        /* PQLite: install the VFS shim that stores the encryption header
+        ** inside the database file.  Must run after the OS layer is up. */
+        extern int pqlite_vfs_register(void);
+        pqlite_vfs_register();
+      }
+#endif
 #ifdef SQLITE_EXTRA_INIT
       bRunExtraInit = 1;
 #endif

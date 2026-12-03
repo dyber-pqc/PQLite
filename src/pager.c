@@ -809,6 +809,10 @@ int sqlite3PagerDirectReadOk(Pager *pPager, Pgno pgno){
   assert( pPager!=0 );
   assert( pPager->fd!=0 );
   if( pPager->fd->pMethods==0 ) return 0;  /* Case (1) */
+#ifdef PQLITE_ENABLE_PQC
+  /* PQLite: a direct read would return ciphertext to the b-tree layer */
+  if( pPager->pPqcCodec ) return 0;
+#endif
   if( sqlite3PCacheIsDirty(pPager->pPCache) ) return 0; /* Failed (3) */
 #ifndef SQLITE_OMIT_WAL
   if( pPager->pWal ){
@@ -2301,6 +2305,9 @@ static int pager_playback_one_page(
   char *aData;                  /* Temporary storage for the page */
   sqlite3_file *jfd;            /* The file descriptor for the journal file */
   int isSynced;                 /* True if journal page is synced */
+#ifdef PQLITE_ENABLE_PQC
+  int bPqcPlain = 0;            /* aData already decrypted */
+#endif
 
   assert( (isMainJrnl&~1)==0 );      /* isMainJrnl is 0 or 1 */
   assert( (isSavepnt&~1)==0 );       /* isSavepnt is 0 or 1 */
@@ -2435,6 +2442,19 @@ static int pager_playback_one_page(
     if( pgno>pPager->dbFileSize ){
       pPager->dbFileSize = pgno;
     }
+#ifdef PQLITE_ENABLE_PQC
+    /* PQLite: journal records hold ciphertext, which is what was just
+    ** written to the database file.  Decrypt the temp copy before it is
+    ** handed to the backup layer or copied into the page cache. */
+    if( rc==SQLITE_OK && pPager->pPqcCodec ){
+      extern int pqc_codec_decrypt_page(void*, unsigned int, unsigned char*, int);
+      if( pqc_codec_decrypt_page(pPager->pPqcCodec, pgno,
+                                 (unsigned char*)aData, pPager->pageSize) ){
+        return SQLITE_CORRUPT_BKPT;
+      }
+      bPqcPlain = 1;
+    }
+#endif
     if( pPager->pBackup ){
       sqlite3BackupUpdate(pPager->pBackup, pgno, (u8*)aData);
     }
@@ -2473,6 +2493,16 @@ static int pager_playback_one_page(
     */
     void *pData;
     pData = pPg->pData;
+#ifdef PQLITE_ENABLE_PQC
+    if( pPager->pPqcCodec && !bPqcPlain ){
+      extern int pqc_codec_decrypt_page(void*, unsigned int, unsigned char*, int);
+      if( pqc_codec_decrypt_page(pPager->pPqcCodec, pgno,
+                                 (unsigned char*)aData, pPager->pageSize) ){
+        return SQLITE_CORRUPT_BKPT;
+      }
+      bPqcPlain = 1;
+    }
+#endif
     memcpy(pData, (u8*)aData, pPager->pageSize);
     pPager->xReiniter(pPg);
     /* It used to be that sqlite3PcacheMakeClean(pPg) was called here.  But
@@ -4495,16 +4525,20 @@ static int pager_write_pagelist(Pager *pPager, PgHdr *pList){
       pData = pList->pData;
 
 #ifdef PQLITE_ENABLE_PQC
-      /* PQLite: Encrypt page data before writing to disk.
-      ** We copy to pTmpSpace to avoid modifying the in-memory page cache. */
+      /* PQLite: Encrypt page data before writing to disk, into a
+      ** codec-owned buffer so the in-memory page cache stays plaintext.
+      ** Never fall back to writing plaintext. */
       if( pPager->pPqcCodec ){
-        extern int pqc_codec_encrypt_page(void*, unsigned int, unsigned char*, int);
-        memcpy(pPager->pTmpSpace, pData, pPager->pageSize);
-        pqc_codec_encrypt_page(
+        extern const unsigned char *pqc_codec_encrypt_copy(
+            void*, unsigned int, const unsigned char*, int);
+        pData = (char*)pqc_codec_encrypt_copy(
           pPager->pPqcCodec, pgno,
-          (unsigned char*)pPager->pTmpSpace, pPager->pageSize
+          (const unsigned char*)pList->pData, pPager->pageSize
         );
-        pData = pPager->pTmpSpace;
+        if( pData==0 ){
+          rc = SQLITE_IOERR_WRITE;
+          break;
+        }
       }
 #endif
 
@@ -4596,6 +4630,17 @@ static int subjournalPage(PgHdr *pPg){
       i64 offset = (i64)pPager->nSubRec*(4+pPager->pageSize);
       char *pData2;
       pData2 = pData;
+#ifdef PQLITE_ENABLE_PQC
+      /* PQLite: statement journals may live in temp files; store
+      ** ciphertext there too.  Playback decrypts it. */
+      if( pPager->pPqcCodec ){
+        extern const unsigned char *pqc_codec_encrypt_copy(
+            void*, unsigned int, const unsigned char*, int);
+        pData2 = (char*)pqc_codec_encrypt_copy(pPager->pPqcCodec, pPg->pgno,
+                     (const unsigned char*)pData, pPager->pageSize);
+        if( pData2==0 ) return SQLITE_IOERR_WRITE;
+      }
+#endif
       PAGERTRACE(("STMT-JOURNAL %d page %d\n", PAGERID(pPager), pPg->pgno));
       rc = write32bits(pPager->sjfd, offset, pPg->pgno);
       if( rc==SQLITE_OK ){
@@ -6033,6 +6078,18 @@ static SQLITE_NOINLINE int pagerAddPageToRollbackJournal(PgHdr *pPg){
 
   assert( pPager->journalHdr<=pPager->journalOff );
   pData2 = pPg->pData;
+#ifdef PQLITE_ENABLE_PQC
+  /* PQLite: the rollback journal must never hold plaintext pages.  Store
+  ** ciphertext (checksummed as written); playback writes it straight back
+  ** to the database file and decrypts it for the page cache. */
+  if( pPager->pPqcCodec ){
+    extern const unsigned char *pqc_codec_encrypt_copy(
+        void*, unsigned int, const unsigned char*, int);
+    pData2 = (char*)pqc_codec_encrypt_copy(pPager->pPqcCodec, pPg->pgno,
+                 (const unsigned char*)pPg->pData, pPager->pageSize);
+    if( pData2==0 ) return SQLITE_IOERR_WRITE;
+  }
+#endif
   cksum = pager_cksum(pPager, (u8*)pData2);
 
   /* Even if an IO or diskfull error occurs while journalling the
@@ -6398,6 +6455,15 @@ static int pager_incr_changecounter(Pager *pPager, int isDirectMode){
         const void *zBuf;
         assert( pPager->dbFileSize>0 );
         zBuf = pPgHdr->pData;
+#ifdef PQLITE_ENABLE_PQC
+        if( pPager->pPqcCodec ){
+          extern const unsigned char *pqc_codec_encrypt_copy(
+              void*, unsigned int, const unsigned char*, int);
+          zBuf = pqc_codec_encrypt_copy(pPager->pPqcCodec, 1,
+                     (const unsigned char*)pPgHdr->pData, pPager->pageSize);
+          if( zBuf==0 ) rc = SQLITE_IOERR_WRITE;
+        }
+#endif
         if( rc==SQLITE_OK ){
           rc = sqlite3OsWrite(pPager->fd, zBuf, pPager->pageSize, 0);
           pPager->aStat[PAGER_STAT_WRITE]++;
@@ -7632,6 +7698,13 @@ static int pagerOpenWal(Pager *pPager){
         pPager->fd, pPager->zWal, pPager->exclusiveMode,
         pPager->journalSizeLimit, &pPager->pWal
     );
+#ifdef PQLITE_ENABLE_PQC
+    /* PQLite: a WAL opened after the key was set must encrypt frames too */
+    if( rc==SQLITE_OK && pPager->pPqcCodec ){
+      extern void pqliteWalSetCodec(Wal*, void*);
+      pqliteWalSetCodec(pPager->pWal, pPager->pPqcCodec);
+    }
+#endif
 #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
     if( rc==SQLITE_OK ){
       sqlite3WalDb(pPager->pWal, pPager->dbWal);

@@ -5,33 +5,69 @@ All notable changes to PQLite will be documented in this file.
 ## [Unreleased]
 
 ### Security
-- **Encryption codec: ML-KEM keypair not bound to the password; decapsulation
-  success treated as key correctness.** `pqc_codec_init_existing()` generated
-  a fresh *random* ML-KEM keypair with `OQS_KEM_keypair()` and decapsulated
-  the stored ciphertext with it. ML-KEM implicit rejection (FIPS 203) makes
-  `OQS_KEM_decaps()` return success with a pseudorandom secret in that case,
-  so the recovered page key was never the one used at creation, wrong
-  passwords and tampered headers were not detected, and the password did not
-  actually protect the KEM layer. Fixed by deriving the keypair
-  deterministically from the password-derived master key with
-  `OQS_KEM_keypair_derand()`, binding the page/HMAC keys to both the KEM
-  shared secret and the master key, and storing an HKDF key-check value in
-  the header that is verified in constant time on open. `pqc_codec_rekey()`
-  now runs the full key schedule. The header format version is now 1.1.0;
-  1.0.0 headers are refused (they reference a KEM secret key that was never
-  stored and could not be opened before this fix either).
-- Fixed a use-after-free in the `pqc_kem_decapsulate()` error path.
-- `pqc_codec_init_existing()` now bounds-checks the KEM ciphertext and
-  key-check value against the supplied header length.
-- Reported by **Liheng Ji** (Ant Group & Tsinghua University). Thank you.
+- **Use-after-free in `pqc_kem_decapsulate()` error path.** When
+  `OQS_KEM_decaps()` failed, the cleanup freed the `OQS_KEM` object and then
+  read `kem->length_shared_secret` to wipe the output buffer. The secret is
+  now wiped before the object is freed. Regression test:
+  `test/pqc/pqc_kem_decaps_fail_test.c` (forces the failure, runs under
+  AddressSanitizer). Reported by **Liheng Ji** (Ant Group & Tsinghua
+  University). Thank you.
+
+The following issues in the page-encryption codec were found while fixing
+the report above:
+
+- **ML-KEM keypair not bound to the password; decapsulation success
+  trusted.** On open, a fresh random keypair decapsulated the stored
+  ciphertext; ML-KEM implicit rejection (FIPS 203) returns a pseudorandom
+  secret instead of an error, so wrong keys and tampered headers were not
+  detected. The keypair is now derived from the password-derived master key
+  with `OQS_KEM_keypair_derand()`, and an AES-256-GCM-wrapped data key
+  provides explicit key confirmation.
+- **AES-GCM nonce reuse.** The page IV was derived only from the page
+  number, so every rewrite of a page (and every WAL frame for it) reused the
+  same key and IV. Each write now uses a fresh random IV.
+- **Page corruption.** The 16-byte GCM tag overwrote the last 16 bytes of
+  every page because no reserved space was set aside; databases became
+  corrupt once pages were re-read from disk. Pages now reserve 32 bytes for
+  the IV and tag.
+- **Plaintext on disk.** Rollback-journal and statement-journal records,
+  and WAL frames when WAL was enabled after keying, were written in
+  plaintext. Large values read through SQLite's direct overflow-page path
+  bypassed decryption. All are now encrypted / disabled for encrypted
+  databases. Encryption failures now abort the write instead of falling
+  back to plaintext.
+- **Encrypted databases could not be re-opened.** `PRAGMA pqc_key` always
+  generated new keys and the header was never persisted. The header is now
+  stored at the start of the database file (see Changed) and re-opening
+  with the right key works.
+- `pqc_codec_init_existing()` bounds-checks all header fields.
 
 ### Changed
+- **New encrypted file format (header version 1.2.0).** A 4 KiB header
+  with two key slots precedes the SQLite image; a `pqlite` VFS shim
+  (`src/pqc/pqc_vfs.c`, installed as the default VFS) hides it from the
+  pager and keeps SQLite's lock-byte range free of data. Databases written
+  by earlier versions could not be re-opened and are not supported.
+- `PRAGMA pqc_key` raises an SQL error for a wrong key, an existing
+  plaintext database, or an in-memory database, instead of returning text.
+- `PRAGMA pqc_rekey` rewraps the data key in a new key slot, then erases the
+  old slot; it no longer leaves the database unreadable.
+- `pqc_*` pragmas now declare their result column, so their values are
+  visible to callers (previously returned as empty rows).
 - liboqs minimum version is now **0.13.0** (`OQS_KEM_keypair_derand`); CI,
   release workflows and the Dockerfile are updated.
 
 ### Added
-- `pqc_kem_keygen_derand()` and the `test/pqc/pqc_codec_test.c` regression
-  test (run in CI).
+- `pqc_kem_keygen_derand()`, `pqc_codec_encrypt_copy()`.
+- Tests: `test/pqc/pqc_codec_test.c`, `test/pqc/pqc_vfs_test.c`,
+  `test/pqc/pqc_kem_decaps_fail_test.c`, `test/pqc/pqc_encryption_test.sh`
+  (end-to-end: re-open, wrong key, rekey, rollback/hot journal, savepoints,
+  WAL, VACUUM, page sizes, no plaintext on disk). All run in CI.
+
+### Known limitations
+- Temporary files (temp tables, the `VACUUM` scratch database, backup
+  targets) are not encrypted; use `PRAGMA temp_store=MEMORY`.
+- Encryption cannot be added to an existing plaintext database in place.
 
 ## [1.2.0] - 2026-04-01
 

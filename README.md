@@ -136,7 +136,25 @@ pqlite> PRAGMA pqc_key='my-quantum-safe-password';
 pqlite> CREATE TABLE secrets(id INTEGER PRIMARY KEY, data TEXT);
 pqlite> INSERT INTO secrets VALUES(1, 'quantum-safe data');
 pqlite> .quit
+
+# Re-open it later: the key must be the first statement
+./pqlite3 secure.db
+pqlite> PRAGMA pqc_key='my-quantum-safe-password';
+pqlite> SELECT * FROM secrets;
 ```
+
+Notes:
+
+- `PRAGMA pqc_key` encrypts only a **new, empty** database; on an existing
+  plaintext database it returns an error. Set the key before anything else,
+  including `PRAGMA journal_mode=WAL`.
+- A wrong key is an error (`wrong key or corrupted encryption header`).
+- `PRAGMA pqc_rekey='new'` changes the password by rewrapping the data key;
+  pages are not rewritten. Anyone who already holds the data key or an old
+  copy of the file and its old password can still read that copy.
+- Temporary files (temp tables, the `VACUUM` scratch database, backup
+  targets) are not encrypted. Use `PRAGMA temp_store=MEMORY` for sensitive
+  data.
 
 ---
 
@@ -146,16 +164,36 @@ pqlite> .quit
 
 ```
 User Password
-  | PBKDF2-HMAC-SHA-512 (256K iterations, 16-byte random salt)
+  | PBKDF2-HMAC-SHA-512 (256K iterations, 16-byte random salt per key slot)
   v
 Master Key (32 bytes)
-  | ML-KEM-768 encapsulate --> KEM ciphertext (stored in DB header)
+  | HKDF-SHA-256("pqlite-kem-seed") -> ML-KEM-768 KeyGen(d, z)   (deterministic)
+  | ML-KEM-768 encapsulate --> KEM ciphertext (stored in file header)
   v
-KEM Shared Secret (32 bytes)
-  | HKDF-SHA-256("pqlite-page-key", page_number)
+KEM Shared Secret || Master Key
+  | HKDF-SHA-256("pqlite-kek")
   v
-Per-Page AES-256-GCM Key (32 bytes) + IV (12 bytes)
+Key-Encryption Key --AES-256-GCM--> wraps the random Data-Encryption Key (DEK)
+  |                                 (GCM tag = explicit key confirmation)
+  v
+DEK --HKDF--> Page Key --HKDF(page number)--> per-page AES-256-GCM key
 ```
+
+Each page write uses a fresh random 96-bit IV; the IV and GCM tag live in
+32 reserved bytes at the end of every page. The ML-KEM decapsulation key is
+never stored: it is re-derived from the password when the database is
+opened.
+
+### File Format
+
+An encrypted database file is a 4 KiB PQLite header followed by the SQLite
+image. The header holds two key slots (salt, PBKDF2 iterations, KEM
+ciphertext, wrapped DEK) so that `PRAGMA pqc_rekey` never overwrites the
+only valid copy. The `pqlite` VFS, installed as the default VFS, hides the
+header from the pager. The first 100 bytes of page 1 (the SQLite file
+header: page size, reserved bytes, change counter, page count) are stored
+in plaintext and authenticated; everything else, including the schema, is
+encrypted.
 
 ### Encryption Flow
 
@@ -336,6 +374,7 @@ PQLite/
 │   ├── pqc_sig.c/.h                # ML-DSA/SLH-DSA signatures (FIPS 204/205)
 │   ├── pqc_mem.c/.h                # Secure memory management
 │   ├── pqc_codec.c/.h              # Page encryption (AES-256-GCM)
+│   ├── pqc_vfs.c/.h                # VFS shim: in-file encryption header
 │   ├── pqc_integrity.c/.h          # Page HMAC + database signing
 │   ├── pqc_wal_sign.c/.h           # WAL frame signing
 │   ├── pqc_sql_funcs.c/.h          # SQL function extensions
