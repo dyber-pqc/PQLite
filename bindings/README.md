@@ -13,13 +13,29 @@ Copyright (c) 2025-2026 Dyber, Inc. All rights reserved.
 | **Java** | `java/` | `io.dyber.pqlite` | Maven/Gradle |
 | **C#/.NET** | `dotnet/` | `PQLite` | NuGet |
 
+## Requirements
+
+Every binding needs the PQLite library itself: the bindings provide the
+API, PQLite provides the encryption.
+
+- **Rust, Go, Java, C#** link or load `libpqlite3` directly.
+- **Python** uses Python's built-in `sqlite3` module, and **Node.js** uses
+  `better-sqlite3`. These must be built against PQLite instead of stock
+  SQLite. Stock SQLite silently ignores `PRAGMA pqc_key`, so to avoid
+  writing unencrypted data the Python package raises
+  `PQLiteNotAvailableError` from `connect()`, and the Node.js package
+  throws an error with code `PQLITE_NOT_AVAILABLE`, when they are not
+  running on PQLite.
+- Set the key (`pqc_key`) as the first operation on a new or encrypted
+  database.
+
 ## Quick Examples
 
 ### Python
 ```python
 import pqlite3 as sqlite3
-conn = sqlite3.connect('secure.db')
-conn.execute("PRAGMA pqc_key='my-password'")
+conn = sqlite3.connect('secure.db')   # raises if not running on PQLite
+conn.pqc_key('my-password')
 conn.execute("CREATE TABLE t(x TEXT)")
 print(conn.execute("SELECT pqc_version()").fetchone()[0])
 ```

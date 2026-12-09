@@ -33,6 +33,37 @@ function sqlQuote(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
+/*
+ * Fail closed: stock SQLite silently ignores PRAGMA pqc_key, so a database
+ * opened through it would be written unencrypted. Probe a separate
+ * in-memory database once; querying the caller's database before
+ * PRAGMA pqc_key would try to read its encrypted schema.
+ */
+let pqliteChecked = false;
+function requirePqlite() {
+  if (pqliteChecked) return;
+  const probe = new BetterSqlite3(':memory:');
+  let ok = true;
+  try {
+    probe.prepare('SELECT pqc_version()').get();
+  } catch (e) {
+    ok = false;
+  } finally {
+    probe.close();
+  }
+  if (!ok) {
+    const err = new Error(
+      'better-sqlite3 is not built against PQLite, so PRAGMA pqc_key ' +
+      'would be ignored and data written unencrypted. pqlite3 refuses to ' +
+      'open databases without PQLite. Build better-sqlite3 from source ' +
+      'against PQLite: https://github.com/dyber-pqc/PQLite/tree/main/bindings/node'
+    );
+    err.code = 'PQLITE_NOT_AVAILABLE';
+    throw err;
+  }
+  pqliteChecked = true;
+}
+
 class PQLiteDatabase extends BetterSqlite3 {
   /**
    * Open a PQLite database.
@@ -40,6 +71,7 @@ class PQLiteDatabase extends BetterSqlite3 {
    * @param {object} [options] - better-sqlite3 options
    */
   constructor(filename, options = {}) {
+    requirePqlite();
     super(filename, options);
   }
 

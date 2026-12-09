@@ -8,8 +8,8 @@ post-quantum cryptographic protection.
 Usage:
     import pqlite3 as sqlite3
 
-    conn = sqlite3.connect('secure.db')
-    conn.execute("PRAGMA pqc_key='my-password'")
+    conn = sqlite3.connect('secure.db')   # raises if not running on PQLite
+    conn.pqc_key('my-password')
     conn.execute("CREATE TABLE t(x)")
     conn.execute("INSERT INTO t VALUES(?)", ('quantum-safe',))
 
@@ -25,14 +25,11 @@ Install:
 PQLite is a product of Dyber, Inc.
 """
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 __author__ = "Dyber, Inc."
 __license__ = "MIT"
 
-import ctypes
-import ctypes.util
-import os
-import sys
+import sqlite3 as _stdlib_sqlite3
 
 # Re-export standard sqlite3 module constants and exceptions
 from sqlite3 import (
@@ -45,62 +42,61 @@ from sqlite3 import (
     sqlite_version, sqlite_version_info,
 )
 
-# Try to load the PQLite shared library
-_lib_names = [
-    'libpqlite3.so',
-    'libpqlite3.dylib',
-    'pqlite3.dll',
-]
 
-_lib_path = None
-for name in _lib_names:
-    # Check alongside this package first
-    pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    candidate = os.path.join(pkg_dir, name)
-    if os.path.exists(candidate):
-        _lib_path = candidate
-        break
-    # Check system paths
-    found = ctypes.util.find_library('pqlite3')
-    if found:
-        _lib_path = found
-        break
+class PQLiteNotAvailableError(NotSupportedError):
+    """The SQLite library behind Python's sqlite3 module is not PQLite.
 
-# If PQLite library is not available, fall back to standard sqlite3
-# with a warning. This allows the package to work even without
-# the PQLite native library (just without PQC features).
-_has_pqc = False
+    Stock SQLite silently ignores PRAGMA pqc_key, so a database opened
+    through it would be written unencrypted. pqlite3 refuses to open
+    databases in that case rather than fall back to plaintext.
+    """
 
-if _lib_path:
+
+_NOT_AVAILABLE_MSG = (
+    "Python's sqlite3 module is not linked against PQLite (it uses SQLite "
+    "%s), so PRAGMA pqc_key would be ignored and data written unencrypted. "
+    "pqlite3 refuses to open databases without PQLite. Use a Python whose "
+    "sqlite3 module is built against libpqlite3: "
+    "https://github.com/dyber-pqc/PQLite/tree/main/bindings/python"
+)
+
+
+def _engine_has_pqc(conn):
+    """Return True if the SQLite engine behind conn is PQLite."""
     try:
-        _lib = ctypes.CDLL(_lib_path)
-        _has_pqc = True
-    except OSError:
-        _has_pqc = False
+        conn.execute("SELECT pqc_version()").fetchone()
+        return True
+    except _stdlib_sqlite3.OperationalError:
+        return False
 
-if not _has_pqc:
-    import warnings
-    warnings.warn(
-        "PQLite native library not found. Falling back to standard sqlite3. "
-        "PQC features (PRAGMA pqc_key, pqc_version(), etc.) will not be available. "
-        "Install the PQLite library: https://github.com/dyber-pqc/PQLite",
-        RuntimeWarning, stacklevel=2
-    )
 
-# Import sqlite3's connect and wrap it
-import sqlite3 as _stdlib_sqlite3
+def _probe():
+    # Probe a separate in-memory database: querying the caller's database
+    # before PRAGMA pqc_key would try to read its encrypted schema.
+    conn = _stdlib_sqlite3.connect(":memory:")
+    try:
+        return _engine_has_pqc(conn)
+    finally:
+        conn.close()
+
+
+_has_pqc = _probe()
+
 
 def connect(database, timeout=5.0, detect_types=0, isolation_level='',
             check_same_thread=True, factory=None, cached_statements=128,
             uri=False):
-    """Open a connection to a PQLite/SQLite database.
+    """Open a connection to a PQLite database.
 
-    This is a drop-in replacement for sqlite3.connect() that uses the
-    PQLite library for post-quantum encryption support.
+    A drop-in replacement for sqlite3.connect(). Raises
+    PQLiteNotAvailableError if the underlying SQLite library is not
+    PQLite, instead of silently opening an unencrypted database.
 
     After connecting, set encryption with:
-        conn.execute("PRAGMA pqc_key='your-password'")
+        conn.pqc_key("your-password")
     """
+    if not _has_pqc:
+        raise PQLiteNotAvailableError(_NOT_AVAILABLE_MSG % sqlite_version)
     if factory is None:
         factory = Connection
 
@@ -167,5 +163,5 @@ version = __version__
 pqlite_version = __version__
 
 def has_pqc():
-    """Return True if PQLite native library is loaded."""
+    """Return True if Python's sqlite3 module is running on PQLite."""
     return _has_pqc

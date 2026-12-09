@@ -35,6 +35,7 @@ package pqlite
 import "C"
 import (
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
@@ -96,12 +97,12 @@ func (d *DB) Exec(sql string, args ...interface{}) error {
 
 // PQCKey sets the PQC encryption key for this database.
 func (d *DB) PQCKey(password string) error {
-	return d.Exec(fmt.Sprintf("PRAGMA pqc_key='%s'", password))
+	return d.Exec(fmt.Sprintf("PRAGMA pqc_key='%s'", strings.ReplaceAll(password, "'", "''")))
 }
 
 // PQCRekey changes the PQC encryption key.
 func (d *DB) PQCRekey(newPassword string) error {
-	return d.Exec(fmt.Sprintf("PRAGMA pqc_rekey='%s'", newPassword))
+	return d.Exec(fmt.Sprintf("PRAGMA pqc_rekey='%s'", strings.ReplaceAll(newPassword, "'", "''")))
 }
 
 // PQCVersion returns the PQLite version string.

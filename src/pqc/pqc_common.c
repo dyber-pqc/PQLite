@@ -14,7 +14,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define PQLITE_VERSION "1.3.0"
+#define PQLITE_VERSION "1.3.1"
 #define PQLITE_SQLITE_VERSION "3.53.0"
 
 /*

@@ -1,6 +1,6 @@
 {
   "name": "pqlite3",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Post-Quantum SQLite for Node.js — Quantum-resistant database encryption",
   "main": "lib/index.js",
   "keywords": [

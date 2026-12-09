@@ -97,10 +97,10 @@ namespace PQLite
         }
 
         /// <summary>Set the PQC encryption key.</summary>
-        public void PqcKey(string password) => Execute($"PRAGMA pqc_key='{password}'");
+        public void PqcKey(string password) => Execute($"PRAGMA pqc_key='{password.Replace("'", "''")}'");
 
         /// <summary>Change the PQC encryption key.</summary>
-        public void PqcRekey(string newPassword) => Execute($"PRAGMA pqc_rekey='{newPassword}'");
+        public void PqcRekey(string newPassword) => Execute($"PRAGMA pqc_rekey='{newPassword.Replace("'", "''")}'");
 
         /// <summary>Get the PQLite version string.</summary>
         public string PqcVersion() => QueryScalar("SELECT pqc_version()");

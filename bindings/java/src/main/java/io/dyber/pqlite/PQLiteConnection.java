@@ -75,7 +75,7 @@ public class PQLiteConnection implements AutoCloseable {
      * @param password Encryption password
      */
     public void pqcKey(String password) throws SQLException {
-        execute("PRAGMA pqc_key='" + password + "'");
+        execute("PRAGMA pqc_key='" + password.replace("'", "''") + "'");
     }
 
     /**
@@ -84,13 +84,13 @@ public class PQLiteConnection implements AutoCloseable {
      * @param newPassword New encryption password
      */
     public void pqcRekey(String newPassword) throws SQLException {
-        execute("PRAGMA pqc_rekey='" + newPassword + "'");
+        execute("PRAGMA pqc_rekey='" + newPassword.replace("'", "''") + "'");
     }
 
     /**
      * Get the PQLite version string.
      *
-     * @return Version string (e.g., "PQLite 1.3.0 ...")
+     * @return Version string (e.g., "PQLite 1.3.1 ...")
      */
     public String pqcVersion() throws SQLException {
         try (Statement stmt = jdbcConnection.createStatement();

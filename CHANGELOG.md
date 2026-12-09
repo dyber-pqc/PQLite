@@ -2,6 +2,32 @@
 
 All notable changes to PQLite will be documented in this file.
 
+## [1.3.1] - 2026-12-09
+
+### Fixed
+- **Reported SQLite version.** Releases since 1.0.0 overwrote SQLite's
+  `VERSION` file with the PQLite version, so `sqlite3_libversion()` and
+  `sqlite_version()` reported "1.2.0" instead of "3.53.0". Software that
+  checks the SQLite version (Python's `sqlite3` module requires 3.7.15 or
+  later) refused to load PQLite. PQLite's own version is reported by
+  `pqc_version()`.
+- **Python and Node.js bindings fall back to unencrypted SQLite.** Both
+  packages ran on stock SQLite (Python's built-in `sqlite3` module, and
+  `better-sqlite3`), which silently ignores `PRAGMA pqc_key`, so databases
+  were written unencrypted. They now fail closed: Python's `connect()`
+  raises `PQLiteNotAvailableError`, and Node.js throws an error with code
+  `PQLITE_NOT_AVAILABLE`, unless the engine is PQLite.
+- **Password quoting in all bindings.** The `pqc_key`/`pqc_rekey` helpers
+  (Python, Node.js, Rust, Go, Java, C#) interpolated the password into the
+  PRAGMA unescaped; a password containing `'` broke the statement or
+  injected SQL.
+- **npm package install.** The package ran `node-gyp rebuild` without a
+  `binding.gyp`, so `npm install pqlite3` failed.
+
+### Changed
+- Python, Node.js and Rust bindings are versioned with PQLite (1.3.1) and
+  published to PyPI, npm and crates.io.
+
 ## [1.3.0] - 2026-12-09
 
 ### Security
