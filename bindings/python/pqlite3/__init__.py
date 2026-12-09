@@ -25,7 +25,7 @@ Install:
 PQLite is a product of Dyber, Inc.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 __author__ = "Dyber, Inc."
 __license__ = "MIT"
 

@@ -2,7 +2,7 @@
 
 All notable changes to PQLite will be documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-09
 
 ### Security
 - **Use-after-free in `pqc_kem_decapsulate()` error path.** When

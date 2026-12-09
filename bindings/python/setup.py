@@ -8,7 +8,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="pqlite3",
-    version="1.1.0",
+    version="1.3.0",
     description="Post-Quantum SQLite — Drop-in replacement for Python's sqlite3 with PQC encryption",
     long_description=open("README.md").read() if __import__("os").path.exists("README.md") else "",
     long_description_content_type="text/markdown",

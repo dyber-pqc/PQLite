@@ -79,6 +79,9 @@ jobs:
     name: Create GitHub Release
     needs: build-release
     runs-on: ubuntu-22.04
+    environment:
+      name: release
+      url: https://github.com/dyber-pqc/PQLite/releases/tag/${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -93,28 +96,31 @@ jobs:
           find release-artifacts -type f \( -name "pqlite3*" -o -name "*.sha256" \) -exec cp {} final/ \;
           ls -la final/
 
+      - name: Extract release notes from CHANGELOG
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          awk -v v="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "[" v "]")) { found=1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          {
+            echo "**Post-Quantum SQLite** — quantum-resistant database encryption."
+            echo "A product of [Dyber, Inc.](https://github.com/dyber-pqc)"
+            echo
+            cat notes.md
+            echo
+            echo "### Downloads"
+            echo 'Verify checksums: `shasum -a 256 -c pqlite3-*.sha256`'
+            echo
+            echo 'Docker: `docker pull ghcr.io/dyber-pqc/pqlite:'"$VERSION"'`'
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           name: PQLite ${{ github.ref_name }}
-          body: |
-            ## PQLite ${{ github.ref_name }}
-
-            **Post-Quantum SQLite** — Quantum-resistant database encryption.
-            A product of [Dyber, Inc.](https://github.com/dyber-pqc)
-
-            ### Highlights
-            - ML-KEM-768 key encapsulation (FIPS 203)
-            - AES-256-GCM page encryption
-            - ML-DSA-65 digital signatures (FIPS 204)
-            - Column-level encryption, audit logging, data masking
-            - Row-level security, FIPS 140-3 mode, encrypted backups
-            - Based on SQLite 3.53.0
-
-            ### Downloads
-            Verify checksums: `shasum -a 256 -c pqlite3-*.sha256`
-
-            Copyright (c) 2025-2026 Dyber, Inc.
+          body_path: release-notes.md
           files: final/*
           draft: false
           prerelease: false

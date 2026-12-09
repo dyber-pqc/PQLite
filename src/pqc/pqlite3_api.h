@@ -128,7 +128,7 @@ int pqlite3_verify_database(sqlite3 *db, const PqcSigKeypair *kp,
 /*
 ** Get the PQLite version string.
 ** Returns something like:
-**   "PQLite 1.0.0 (based on SQLite 3.53.0, liboqs 0.12.0)"
+**   "PQLite 1.3.0 (based on SQLite 3.53.0, liboqs 0.13.0)"
 */
 const char *pqlite3_version(void);
 

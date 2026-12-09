@@ -26,7 +26,7 @@ We thank the following researchers for responsibly disclosing security
 issues in PQLite:
 
 - **Liheng Ji** (Ant Group & Tsinghua University) — use-after-free in
-  the `pqc_kem_decapsulate()` error path (fixed in the release after 1.2.0).
+  the `pqc_kem_decapsulate()` error path (fixed in 1.3.0).
 
 ## Cryptographic Standards
 

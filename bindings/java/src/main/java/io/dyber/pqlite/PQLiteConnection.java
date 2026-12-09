@@ -90,7 +90,7 @@ public class PQLiteConnection implements AutoCloseable {
     /**
      * Get the PQLite version string.
      *
-     * @return Version string (e.g., "PQLite 1.1.0 ...")
+     * @return Version string (e.g., "PQLite 1.3.0 ...")
      */
     public String pqcVersion() throws SQLException {
         try (Statement stmt = jdbcConnection.createStatement();

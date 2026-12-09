@@ -23,6 +23,9 @@ jobs:
   docker:
     name: Docker Image
     runs-on: ubuntu-22.04
+    environment:
+      name: ghcr
+      url: https://github.com/dyber-pqc/PQLite/pkgs/container/pqlite
     steps:
       - uses: actions/checkout@v4
 
