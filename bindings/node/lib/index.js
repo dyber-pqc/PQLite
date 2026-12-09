@@ -28,6 +28,11 @@ try {
   );
 }
 
+/** Quote a string as an SQL literal (pragmas cannot take parameters). */
+function sqlQuote(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
 class PQLiteDatabase extends BetterSqlite3 {
   /**
    * Open a PQLite database.
@@ -44,7 +49,7 @@ class PQLiteDatabase extends BetterSqlite3 {
    * @returns {object} Pragma result
    */
   pqcKey(password) {
-    return this.pragma(`pqc_key='${password}'`);
+    return this.pragma(`pqc_key=${sqlQuote(password)}`);
   }
 
   /**
@@ -53,7 +58,7 @@ class PQLiteDatabase extends BetterSqlite3 {
    * @returns {object} Pragma result
    */
   pqcRekey(newPassword) {
-    return this.pragma(`pqc_rekey='${newPassword}'`);
+    return this.pragma(`pqc_rekey=${sqlQuote(newPassword)}`);
   }
 
   /**

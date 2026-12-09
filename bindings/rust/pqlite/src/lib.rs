@@ -130,7 +130,8 @@ impl Connection {
 
     /// Set the PQC encryption key.
     pub fn pqc_key(&self, password: &str) -> Result<()> {
-        self.execute_batch(&format!("PRAGMA pqc_key='{}'", password))
+        // Quote as an SQL string literal: double any single quotes
+        self.execute_batch(&format!("PRAGMA pqc_key='{}'", password.replace('\'', "''")))
             .map(|_| ())
     }
 

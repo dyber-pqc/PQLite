@@ -117,6 +117,11 @@ def connect(database, timeout=5.0, detect_types=0, isolation_level='',
     return conn
 
 
+def _sql_quote(value):
+    """Quote a string as an SQL literal (pragmas cannot take parameters)."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 class Connection(_stdlib_sqlite3.Connection):
     """PQLite database connection.
 
@@ -128,14 +133,14 @@ class Connection(_stdlib_sqlite3.Connection):
 
         Equivalent to: PRAGMA pqc_key='password'
         """
-        self.execute(f"PRAGMA pqc_key='{password}'")
+        self.execute("PRAGMA pqc_key=" + _sql_quote(password))
 
     def pqc_rekey(self, new_password):
         """Change the PQC encryption key.
 
         Equivalent to: PRAGMA pqc_rekey='new_password'
         """
-        self.execute(f"PRAGMA pqc_rekey='{new_password}'")
+        self.execute("PRAGMA pqc_rekey=" + _sql_quote(new_password))
 
     def pqc_version(self):
         """Return the PQLite version string."""
